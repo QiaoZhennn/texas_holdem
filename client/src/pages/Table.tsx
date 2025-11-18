@@ -1,5 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertDialog,
+  AlertDialogBody,
+  AlertDialogContent,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogOverlay,
   Badge,
   Box,
   Button,
@@ -35,7 +41,9 @@ import { CHIP_SET, findChipByAmount } from '../constants/chips'
 import { useRoom } from '../hooks/useRoom'
 import {
   goAllIn,
+  leaveGame,
   placeBet,
+  rebuy,
   resetBets,
   resolveRound,
   revertChip,
@@ -67,35 +75,64 @@ type ChipFlight = {
 
 const TablePage = () => {
   const { roomCode } = useParams()
-  const { room, loading } = useRoom(roomCode)
+  const { room, players, rounds, loading } = useRoom(roomCode)
   const toast = useToast()
   const navigate = useNavigate()
-  const [selectedPlayerId, setSelectedPlayerId] = useState<string | null>(null)
   const [chipFlights, setChipFlights] = useState<ChipFlight[]>([])
-  const { isOpen, onOpen, onClose } = useDisclosure()
+  const {
+    isOpen: isWinnerModalOpen,
+    onOpen: openWinnerModal,
+    onClose: closeWinnerModal,
+  } = useDisclosure()
+  const {
+    isOpen: isLeaveOpen,
+    onOpen: openLeaveModal,
+    onClose: closeLeaveModal,
+  } = useDisclosure()
   const [winnerSelection, setWinnerSelection] = useState<string[]>([])
+  const cancelLeaveRef = useRef<HTMLButtonElement | null>(null)
   const eventCache = useRef(new Set<string>())
   const tableRef = useRef<HTMLDivElement | null>(null)
   const [tableSize, setTableSize] = useState({ width: 0, height: 0 })
+  const [rebuyLoading, setRebuyLoading] = useState(false)
+  const [leaveLoading, setLeaveLoading] = useState(false)
   const currentPlayerId = getStoredPlayerId(roomCode)
 
   const sortedPlayers = useMemo(
-    () =>
-      [...(room?.players ?? [])].sort(
-        (a, b) => a.seatIndex - b.seatIndex,
-      ),
-    [room?.players],
+    () => [...players].sort((a, b) => a.seatIndex - b.seatIndex),
+    [players],
   )
 
+  const activePlayers = useMemo(
+    () => sortedPlayers.filter((player) => player.isActive !== false),
+    [sortedPlayers],
+  )
+
+  const mySeat =
+    sortedPlayers.find((player) => player.id === currentPlayerId) || null
+  const isHost = room?.hostId === currentPlayerId
+  const canBet = Boolean(
+    mySeat && mySeat.isActive !== false && room?.status === 'active',
+  )
+  const canHostControl = Boolean(isHost && room?.status === 'active')
+  const settlement = room?.settlement ?? null
+  const showSettlement = Boolean(room?.status === 'settled' && settlement)
+  const rebuyThreshold = room ? room.buyIn * 0.2 : 0
+  const canRebuy = Boolean(
+    canBet && room && mySeat && mySeat.stack < rebuyThreshold,
+  )
+  const rebuyThresholdDisplay =
+    room && rebuyThreshold ? Math.round(rebuyThreshold * 100) / 100 : 0
+  const chipValue = room?.chipValue ?? 1
+
   useEffect(() => {
-    if (sortedPlayers.length === 0) return
-    if (
-      !selectedPlayerId ||
-      !sortedPlayers.some((player) => player.id === selectedPlayerId)
-    ) {
-      setSelectedPlayerId(sortedPlayers[0].id)
-    }
-  }, [sortedPlayers, selectedPlayerId])
+    setWinnerSelection((prev) => {
+      const filtered = prev.filter((playerId) =>
+        activePlayers.some((player) => player.id === playerId),
+      )
+      return filtered.length === prev.length ? prev : filtered
+    })
+  }, [activePlayers])
 
   useEffect(() => {
     if (!tableRef.current) return
@@ -133,9 +170,9 @@ const TablePage = () => {
   }
 
   const getSeatCenter = (playerId: string) => {
-    const index = sortedPlayers.findIndex((player) => player.id === playerId)
+    const index = activePlayers.findIndex((player) => player.id === playerId)
     if (index === -1 || tableSize.width === 0) return center
-    const pos = seatPosition(index, sortedPlayers.length)
+    const pos = seatPosition(index, activePlayers.length)
     return {
       x: (pos.xPercent / 100) * tableSize.width,
       y: (pos.yPercent / 100) * tableSize.height,
@@ -147,9 +184,9 @@ const TablePage = () => {
   }
 
   const handleChipPress = async (amount: number) => {
-    if (!room || !selectedPlayerId || !canInteract) return
+    if (!room || !mySeat || !canBet) return
     try {
-      await placeBet(room.code, selectedPlayerId, amount)
+      await placeBet(room.code, mySeat.id, amount)
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unable to bet'
@@ -158,9 +195,9 @@ const TablePage = () => {
   }
 
   const handleAllIn = async () => {
-    if (!room || !selectedPlayerId || !canInteract) return
+    if (!room || !mySeat || !canBet) return
     try {
-      await goAllIn(room.code, selectedPlayerId)
+      await goAllIn(room.code, mySeat.id)
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unable to go all in'
@@ -169,9 +206,9 @@ const TablePage = () => {
   }
 
   const handleReturn = async () => {
-    if (!room || !selectedPlayerId || !canInteract) return
+    if (!room || !mySeat || !canBet) return
     try {
-      await returnBet(room.code, selectedPlayerId)
+      await returnBet(room.code, mySeat.id)
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unable to return bet'
@@ -183,8 +220,27 @@ const TablePage = () => {
     }
   }
 
+  const handleRebuy = async () => {
+    if (!room || !mySeat || !canBet) return
+    try {
+      setRebuyLoading(true)
+      await rebuy(room.code, mySeat.id)
+      toast({
+        title: 'Rebuy added',
+        description: `+${room.buyIn} chips credited to ${mySeat.name}`,
+        status: 'success',
+      })
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Unable to rebuy right now'
+      toast({ title: 'Rebuy failed', description: message, status: 'error' })
+    } finally {
+      setRebuyLoading(false)
+    }
+  }
+
   const handleUndoSeat = async (playerId: string) => {
-    if (!room || !canInteract) return
+    if (!room || !mySeat || !canBet || playerId !== mySeat.id) return
     try {
       await revertChip(room.code, playerId)
     } catch (error) {
@@ -195,7 +251,7 @@ const TablePage = () => {
   }
 
   const handleResetBets = async () => {
-    if (!room || !canInteract) return
+    if (!room || !canHostControl) return
     try {
       await resetBets(room.code)
     } catch (error) {
@@ -206,7 +262,7 @@ const TablePage = () => {
   }
 
   const openResolve = () => {
-    if (!room || room.pot === 0 || !canInteract) {
+    if (!room || room.pot === 0 || !canHostControl) {
       toast({
         title: 'Pot is empty',
         description: 'Collect chips before settling.',
@@ -215,14 +271,14 @@ const TablePage = () => {
       return
     }
     setWinnerSelection([])
-    onOpen()
+    openWinnerModal()
   }
 
   const confirmResolve = async () => {
-    if (!room) return
+    if (!room || !canHostControl) return
     try {
       await resolveRound(room.code, winnerSelection)
-      onClose()
+      closeWinnerModal()
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Unable to resolve'
@@ -230,11 +286,25 @@ const TablePage = () => {
     }
   }
 
-  const isHost = room?.hostId === currentPlayerId
-  const canInteract = isHost && room?.status === 'active'
-  const selectedPlayer = room?.players.find(
-    (player) => player.id === selectedPlayerId,
-  )
+  const handleLeaveTable = async () => {
+    if (!room || !currentPlayerId) {
+      closeLeaveModal()
+      navigate('/')
+      return
+    }
+    try {
+      setLeaveLoading(true)
+      await leaveGame(room.code, currentPlayerId)
+      closeLeaveModal()
+      navigate('/')
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Unable to leave the table'
+      toast({ title: 'Leave failed', description: message, status: 'error' })
+    } finally {
+      setLeaveLoading(false)
+    }
+  }
 
   if (!room && !loading) {
     return (
@@ -290,8 +360,8 @@ const TablePage = () => {
               </Stack>
             </Box>
 
-            {sortedPlayers.map((player, index) => {
-              const pos = seatPosition(index, sortedPlayers.length)
+            {activePlayers.map((player, index) => {
+              const pos = seatPosition(index, activePlayers.length)
               return (
                 <MotionBox
                   key={player.id}
@@ -302,16 +372,13 @@ const TablePage = () => {
                   borderRadius="lg"
                   border="1px solid"
                   borderColor={
-                    selectedPlayerId === player.id
-                      ? 'cyan.300'
-                      : 'whiteAlpha.200'
+                    player.id === mySeat?.id ? 'cyan.300' : 'whiteAlpha.200'
                   }
                   bg="rgba(2, 25, 44, 0.9)"
                   p={4}
                   minW="140px"
-                  cursor="pointer"
-                  onClick={() => setSelectedPlayerId(player.id)}
-                  whileHover={{ scale: 1.03 }}
+                  cursor={player.id === mySeat?.id ? 'pointer' : 'default'}
+                  whileHover={{ scale: player.id === mySeat?.id ? 1.03 : 1 }}
                 >
                   <Stack spacing={1}>
                     <Heading size="sm">{player.name}</Heading>
@@ -321,14 +388,17 @@ const TablePage = () => {
                     <Text fontSize="sm" color="whiteAlpha.700">
                       Bet {player.currentBet}
                     </Text>
+                    <Text fontSize="xs" color="whiteAlpha.500">
+                      Buys used: {player.buyCount}
+                    </Text>
                     {player.isAllIn && (
                       <Badge colorScheme="pink" variant="subtle" w="fit-content">
                         All in
                       </Badge>
                     )}
                   </Stack>
-                  {canInteract && (
-                    <Tooltip label="Tap to undo the last chip thrown">
+                  {player.id === mySeat?.id && canBet && (
+                    <Tooltip label="Undo your most recent chip">
                       <Button
                         mt={3}
                         size="xs"
@@ -386,7 +456,8 @@ const TablePage = () => {
             <CardHeader>
               <Heading size="md">Controls</Heading>
               <Text fontSize="sm" color="whiteAlpha.600">
-                Only the host can manipulate chips from this device.
+                Use this panel to manage your own stack. Host-only actions (reset / resolve)
+                stay disabled for everyone else.
               </Text>
             </CardHeader>
             <CardBody>
@@ -396,16 +467,16 @@ const TablePage = () => {
                   <StatNumber>{room?.pot ?? 0} chips in pot</StatNumber>
                 </Stat>
                 <Divider borderColor="whiteAlpha.200" />
-                {selectedPlayer ? (
+                {mySeat ? (
                   <Stack spacing={3}>
-                    <Text fontWeight="semibold">{selectedPlayer.name}</Text>
+                    <Text fontWeight="semibold">{mySeat.name}</Text>
                     <HStack spacing={2} wrap="wrap">
                       {CHIP_SET.map((chip) => (
                         <Button
                           key={chip.value}
                           onClick={() => handleChipPress(chip.value)}
                           isDisabled={
-                            !canInteract || selectedPlayer.stack < chip.value
+                            !canBet || mySeat.stack < chip.value
                           }
                           colorScheme="whiteAlpha"
                           variant="outline"
@@ -424,7 +495,7 @@ const TablePage = () => {
                         colorScheme="pink"
                         flex={1}
                         onClick={handleAllIn}
-                        isDisabled={!canInteract || selectedPlayer.stack === 0}
+                        isDisabled={!canBet || mySeat.stack === 0}
                       >
                         All in
                       </Button>
@@ -433,14 +504,38 @@ const TablePage = () => {
                         colorScheme="whiteAlpha"
                         flex={1}
                         onClick={handleReturn}
-                        isDisabled={!canInteract || selectedPlayer.currentBet === 0}
+                        isDisabled={!canBet || mySeat.currentBet === 0}
                       >
                         Return bet
                       </Button>
                     </HStack>
+                    <Text fontSize="sm" color="whiteAlpha.600">
+                      Buy-ins used: {mySeat.buyCount}
+                    </Text>
+                    {canBet && (
+                      <Stack spacing={2}>
+                        {canRebuy ? (
+                          <Button
+                            colorScheme="teal"
+                            variant="solid"
+                            onClick={handleRebuy}
+                            isLoading={rebuyLoading}
+                          >
+                            Rebuy {room?.buyIn ?? 0} chips
+                          </Button>
+                        ) : (
+                          <Text fontSize="xs" color="whiteAlpha.500">
+                            Rebuy unlocks when your stack drops below{' '}
+                            {rebuyThresholdDisplay} chips (20% of the buy-in).
+                          </Text>
+                        )}
+                      </Stack>
+                    )}
                   </Stack>
                 ) : (
-                  <Text color="whiteAlpha.600">Select a player seat to control chips.</Text>
+                  <Text color="whiteAlpha.600">
+                    Join the room on this device (Lobby → Join Room) to unlock chip controls.
+                  </Text>
                 )}
                 <Divider borderColor="whiteAlpha.200" />
                 <HStack>
@@ -448,7 +543,7 @@ const TablePage = () => {
                     colorScheme="purple"
                     flex={1}
                     onClick={openResolve}
-                    isDisabled={!canInteract || (room?.pot ?? 0) === 0}
+                    isDisabled={!canHostControl || (room?.pot ?? 0) === 0}
                   >
                     Resolve round
                   </Button>
@@ -457,26 +552,35 @@ const TablePage = () => {
                       aria-label="Reset bets"
                       icon={<RepeatIcon />}
                       onClick={handleResetBets}
-                      isDisabled={!canInteract || (room?.pot ?? 0) === 0}
+                      isDisabled={!canHostControl || (room?.pot ?? 0) === 0}
                     />
                   </Tooltip>
                 </HStack>
-                <Button variant="ghost" onClick={() => navigate('/')}>
+                <Button
+                  variant="ghost"
+                  onClick={openLeaveModal}
+                  isLoading={leaveLoading}
+                >
                   Back to lobby
                 </Button>
               </Stack>
             </CardBody>
           </Card>
 
-          {room && room.history && room.history.length > 0 && (
+          {rounds.length > 0 && (
             <Box mt={6}>
-              <RoundHistory history={room.history} />
+              <RoundHistory rounds={rounds} />
             </Box>
           )}
         </Box>
       </Flex>
 
-      <Modal isOpen={isOpen} onClose={onClose} isCentered size="lg">
+      <Modal
+        isOpen={isWinnerModalOpen}
+        onClose={closeWinnerModal}
+        isCentered
+        size="lg"
+      >
         <ModalOverlay />
         <ModalContent bg="rgba(6, 30, 50, 0.95)">
           <ModalHeader>Choose the winner(s)</ModalHeader>
@@ -486,10 +590,11 @@ const TablePage = () => {
               Tap every player that should split the pot. Extra chips go to the earliest picks.
             </Text>
             <Stack spacing={2}>
-              {room?.players.map((player) => (
+              {activePlayers.map((player) => (
                 <Checkbox
                   key={player.id}
                   isChecked={winnerSelection.includes(player.id)}
+                  isDisabled={!canHostControl}
                   onChange={(event) => {
                     const checked = event.target.checked
                     setWinnerSelection((prev) =>
@@ -505,19 +610,135 @@ const TablePage = () => {
             </Stack>
           </ModalBody>
           <ModalFooter>
-            <Button variant="ghost" mr={3} onClick={onClose}>
+            <Button variant="ghost" mr={3} onClick={closeWinnerModal}>
               Cancel
             </Button>
             <Button
               colorScheme="green"
               onClick={confirmResolve}
-              isDisabled={winnerSelection.length === 0}
+              isDisabled={winnerSelection.length === 0 || !canHostControl}
             >
               Award Pot
             </Button>
           </ModalFooter>
         </ModalContent>
       </Modal>
+
+      <AlertDialog
+        isOpen={isLeaveOpen}
+        leastDestructiveRef={cancelLeaveRef}
+        onClose={closeLeaveModal}
+      >
+        <AlertDialogOverlay />
+        <AlertDialogContent bg="rgba(6, 30, 50, 0.95)">
+          <AlertDialogHeader fontSize="lg" fontWeight="bold">
+            Leave the table?
+          </AlertDialogHeader>
+          <AlertDialogBody>
+            Leaving returns you to the lobby. If fewer than two active players remain, the game
+            will settle immediately and everyone will see the final accounting summary.
+          </AlertDialogBody>
+          <AlertDialogFooter>
+            <Button ref={cancelLeaveRef} onClick={closeLeaveModal}>
+              Stay
+            </Button>
+            <Button
+              colorScheme="red"
+              onClick={handleLeaveTable}
+              ml={3}
+              isLoading={leaveLoading}
+            >
+              Leave table
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {showSettlement && settlement && (
+        <Modal
+          isOpen={showSettlement}
+          onClose={() => {}}
+          closeOnOverlayClick={false}
+          isCentered
+          size="4xl"
+        >
+          <ModalOverlay />
+          <ModalContent bg="rgba(6, 30, 50, 0.95)">
+            <ModalHeader>Game settled</ModalHeader>
+            <ModalBody>
+              <Stack spacing={6}>
+                <Box>
+                  <Heading size="sm" mb={3}>
+                    Final stacks
+                  </Heading>
+                  <Stack spacing={3}>
+                    {settlement.finalStacks.map((entry) => (
+                      <Flex
+                        key={entry.playerId}
+                        justify="space-between"
+                        align="center"
+                        border="1px solid"
+                        borderColor="whiteAlpha.200"
+                        borderRadius="md"
+                        p={3}
+                      >
+                        <Box>
+                          <Text fontWeight="bold">{entry.name}</Text>
+                          <Text fontSize="sm" color="whiteAlpha.700">
+                            Stack {entry.stack} chips (
+                            ${(entry.stack * chipValue).toFixed(2)})
+                          </Text>
+                          <Text fontSize="xs" color="whiteAlpha.500">
+                            Buy-ins: {entry.buyIns} · Net chips {entry.netChips}
+                          </Text>
+                        </Box>
+                        <Badge
+                          colorScheme={
+                            entry.netUsd > 0
+                              ? 'green'
+                              : entry.netUsd < 0
+                                ? 'red'
+                                : 'gray'
+                          }
+                          fontSize="md"
+                          px={3}
+                        >
+                          {entry.netUsd >= 0 ? '+' : ''}
+                          ${entry.netUsd.toFixed(2)}
+                        </Badge>
+                      </Flex>
+                    ))}
+                  </Stack>
+                </Box>
+
+                <Box>
+                  <Heading size="sm" mb={3}>
+                    Recommended transfers
+                  </Heading>
+                  {settlement.transfers.length === 0 ? (
+                    <Text color="whiteAlpha.600">
+                      Everyone is even. No money needs to move.
+                    </Text>
+                  ) : (
+                    <Stack spacing={2}>
+                      {settlement.transfers.map((transfer, index) => (
+                        <Text key={`${transfer.from}-${transfer.to}-${index}`}>
+                          <strong>{transfer.from}</strong> pays{' '}
+                          <strong>${transfer.amountUsd.toFixed(2)}</strong> to{' '}
+                          <strong>{transfer.to}</strong>
+                        </Text>
+                      ))}
+                    </Stack>
+                  )}
+                </Box>
+              </Stack>
+            </ModalBody>
+            <ModalFooter>
+              <Button onClick={() => navigate('/')}>Return to lobby</Button>
+            </ModalFooter>
+          </ModalContent>
+        </Modal>
+      )}
     </Box>
   )
 }

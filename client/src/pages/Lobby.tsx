@@ -55,17 +55,38 @@ const LobbyPage = () => {
   const toast = useToast()
   const navigate = useNavigate()
 
-  const { room } = useRoom(roomCode)
+  const { room, players, rounds } = useRoom(roomCode)
   const currentPlayerId = useMemo(
     () => getStoredPlayerId(roomCode),
     [roomCode],
   )
+  const activePlayers = useMemo(
+    () => players.filter((player) => player.isActive !== false),
+    [players],
+  )
+  const finishedPlayers = useMemo(
+    () => players.filter((player) => player.isActive === false),
+    [players],
+  )
+  const isSettled = room?.status === 'settled'
+  const formatTimestamp = (value?: unknown) => {
+    if (value && typeof value === 'object' && 'toDate' in value) {
+      return (value as { toDate: () => Date }).toDate().toLocaleString()
+    }
+    return ''
+  }
 
   useEffect(() => {
     if (roomCode) {
       localStorage.setItem(CURRENT_ROOM_KEY, roomCode)
     }
   }, [roomCode])
+
+  useEffect(() => {
+    if (room && room.status === 'active') {
+      navigate(`/table/${room.code}`)
+    }
+  }, [room?.status, room?.code, navigate])
 
   const handleCreateRoom = async () => {
     if (!hostName.trim()) {
@@ -124,8 +145,9 @@ const LobbyPage = () => {
   }
 
   const handleStart = async () => {
-    if (!room || room.status === 'active') {
-      navigate(`/table/${room?.code}`)
+    if (!room) return
+    if (room.status === 'active' || room.status === 'settled') {
+      navigate(`/table/${room.code}`)
       return
     }
     try {
@@ -141,7 +163,32 @@ const LobbyPage = () => {
     }
   }
 
-  const canStart = room && room.players.length >= 2 && room.hostId === currentPlayerId
+  const canStart =
+    room &&
+    room.status === 'inactive' &&
+    activePlayers.length >= 2 &&
+    room.hostId === currentPlayerId
+
+  const primaryActionLabel = room
+    ? room.status === 'active'
+      ? 'Enter Table'
+      : room.status === 'settled'
+        ? 'View Summary'
+        : 'Start Game'
+    : 'Start Game'
+
+  const statusMeta = room
+    ? room.status === 'active'
+      ? { color: 'green', label: 'Live' }
+      : room.status === 'settled'
+        ? { color: 'purple', label: 'Settled' }
+        : { color: 'yellow', label: 'Lobby' }
+    : { color: 'gray', label: 'No room' }
+
+  const settledAtText =
+    room?.settlement && room.settlement.finalizedAt
+      ? formatTimestamp(room.settlement.finalizedAt)
+      : ''
 
   return (
     <Box className="table-cloth" minH="100vh" py={12}>
@@ -246,7 +293,7 @@ const LobbyPage = () => {
                   <Button
                     colorScheme="teal"
                     onClick={handleJoin}
-                    isDisabled={!joinCode}
+                    isDisabled={!joinCode || isSettled}
                     isLoading={pending}
                   >
                     Join Room
@@ -263,9 +310,7 @@ const LobbyPage = () => {
                   <Heading size="md">Room {room.code}</Heading>
                   <Text fontSize="sm" color="whiteAlpha.700">
                     Status:{' '}
-                    <Badge colorScheme={room.status === 'active' ? 'green' : 'yellow'}>
-                      {room.status === 'active' ? 'Live' : 'Lobby'}
-                    </Badge>
+                    <Badge colorScheme={statusMeta.color}>{statusMeta.label}</Badge>
                   </Text>
                 </CardHeader>
                 <CardBody>
@@ -295,10 +340,10 @@ const LobbyPage = () => {
                       <Button
                         colorScheme="purple"
                         onClick={handleStart}
-                        isDisabled={!canStart}
+                        isDisabled={!room || (room.status === 'inactive' && !canStart)}
                         isLoading={pending}
                       >
-                        {room.status === 'active' ? 'Enter Table' : 'Start Game'}
+                        {primaryActionLabel}
                       </Button>
                       <Text color="whiteAlpha.600" fontSize="sm">
                         Share this link with players once live:{' '}
@@ -311,13 +356,13 @@ const LobbyPage = () => {
 
               <Card bg="rgba(8,32,50,0.85)" border="1px solid" borderColor="whiteAlpha.200">
                 <CardHeader pb={4}>
-                  <Heading size="md">Players ({room.players.length})</Heading>
+                  <Heading size="md">Players ({activePlayers.length})</Heading>
                   <Text fontSize="sm" color="whiteAlpha.700">
                     Everyone sees stacks update in real time via Firebase.
                   </Text>
                 </CardHeader>
                 <CardBody>
-                  {room.players.map((player) => (
+                  {activePlayers.map((player) => (
                     <Flex
                       key={player.id}
                       justify="space-between"
@@ -333,17 +378,126 @@ const LobbyPage = () => {
                         <Text fontSize="sm" color="whiteAlpha.600">
                           Seat {player.seatIndex + 1}
                         </Text>
+                        <Text fontSize="xs" color="whiteAlpha.500">
+                          Buy-ins: {player.buyCount}
+                        </Text>
                       </Box>
                       <Text>{player.stack} chips</Text>
                     </Flex>
                   ))}
+                  {activePlayers.length === 0 && (
+                    <Text color="whiteAlpha.600">No active players.</Text>
+                  )}
                 </CardBody>
               </Card>
+
+              {finishedPlayers.length > 0 && (
+                <Card bg="rgba(32,8,40,0.85)" border="1px solid" borderColor="whiteAlpha.200">
+                  <CardHeader pb={4}>
+                    <Heading size="md">Finished players ({finishedPlayers.length})</Heading>
+                    <Text fontSize="sm" color="whiteAlpha.700">
+                      These players have left the table but their stacks remain in the final ledger.
+                    </Text>
+                  </CardHeader>
+                  <CardBody>
+                    {finishedPlayers.map((player) => (
+                      <Flex
+                        key={player.id}
+                        justify="space-between"
+                        align="center"
+                        borderRadius="md"
+                        border="1px dashed"
+                        borderColor="whiteAlpha.200"
+                        p={3}
+                        mb={2}
+                      >
+                        <Box>
+                          <Text fontWeight="bold">{player.name}</Text>
+                          <Text fontSize="xs" color="whiteAlpha.500">
+                            Buy-ins: {player.buyCount}
+                          </Text>
+                        </Box>
+                        <Text>{player.stack} chips</Text>
+                      </Flex>
+                    ))}
+                  </CardBody>
+                </Card>
+              )}
             </SimpleGrid>
           )}
 
-          {room && room.history && room.history.length > 0 && (
-            <RoundHistory history={room.history} />
+          {rounds.length > 0 && <RoundHistory rounds={rounds} />}
+
+          {room?.settlement && (
+              <Card bg="rgba(8,32,50,0.85)" border="1px solid" borderColor="whiteAlpha.200">
+              <CardHeader>
+                <Heading size="md">Final accounting</Heading>
+                <Text fontSize="sm" color="whiteAlpha.600">
+                  {settledAtText
+                    ? `Game settled at ${settledAtText}. `
+                    : 'Game settled. '}
+                  Here&apos;s who won what and the recommended transfers.
+                </Text>
+              </CardHeader>
+              <CardBody>
+                <Stack spacing={4}>
+                  <Stack spacing={2}>
+                    {room.settlement.finalStacks.map((entry) => (
+                      <Flex
+                        key={entry.playerId}
+                        justify="space-between"
+                        align="center"
+                        border="1px solid"
+                        borderColor="whiteAlpha.200"
+                        borderRadius="md"
+                        p={3}
+                      >
+                        <Box>
+                          <Text fontWeight="bold">{entry.name}</Text>
+                          <Text fontSize="sm" color="whiteAlpha.600">
+                            Stack {entry.stack} chips
+                          </Text>
+                          <Text fontSize="xs" color="whiteAlpha.500">
+                            Buy-ins: {entry.buyIns} · Net chips {entry.netChips}
+                          </Text>
+                        </Box>
+                        <Badge
+                          colorScheme={
+                            entry.netUsd > 0
+                              ? 'green'
+                              : entry.netUsd < 0
+                                ? 'red'
+                                : 'gray'
+                          }
+                        >
+                          {entry.netUsd >= 0 ? '+' : ''}
+                          ${entry.netUsd.toFixed(2)}
+                        </Badge>
+                      </Flex>
+                    ))}
+                  </Stack>
+                  <Box>
+                    <Heading size="sm" mb={2}>
+                      Transfers
+                    </Heading>
+                    {room.settlement.transfers.length === 0 ? (
+                      <Text color="whiteAlpha.600">
+                        Everyone is square—no payouts required.
+                      </Text>
+                    ) : (
+                      <Stack spacing={1}>
+                        {room.settlement.transfers.map((transfer, index) => (
+                          <Text key={`${transfer.from}-${transfer.to}-${index}`}>
+                            {transfer.from} pays ${transfer.amountUsd.toFixed(2)} to{' '}
+                            {transfer.to}
+                          </Text>
+                        ))}
+                      </Stack>
+                    )}
+                  </Box>
+                </Stack>
+              </CardBody>
+            </Card>
           )}
         </Stack>
       </Container>

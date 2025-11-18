@@ -71,6 +71,56 @@ npm run preview        # serve client/dist
 
 Only the host (or whoever owns the current browser session that created the room) can move chips, undo throws, reset bets, or resolve rounds. Other devices stay in perfect sync for transparency.
 
+## Firestore Data Model
+Firestore is set up with the default database (named `(default)`) and the following logical structure. All documents carry a `status` field whose value is either `inactive` (new room waiting for host to start) or `active` (table live and open for additional players):
+
+```
+rooms (collection)
+│
+├─ {roomCode} (document)
+│   ├─ lobbyRoomId: string          # 4-digit room code shared in the lobby
+│   ├─ status: "inactive" | "active"# inactive = setup only, active = players may join + play
+│   ├─ hostId: string               # playerId of the host
+│   ├─ buyIn: number                # starting stack (chips)
+│   ├─ chipValue: number            # USD per chip
+│   ├─ pot: number                  # live pot (chips)
+│   ├─ roundNumber: number          # increments after every resolved hand
+│   ├─ createdAt / updatedAt: ts
+│   └─ meta... (table theme, etc.)
+│
+├─ players (sub-collection under each room)
+│     └─ {playerId}
+│          ├─ name: string
+│          ├─ seatIndex: number
+│          ├─ stack: number
+│          ├─ currentBet: number
+│          ├─ isAllIn: boolean
+│          ├─ joinedAt: ts
+│          └─ ownerDeviceId: string (optional for permissions)
+│
+├─ rounds (sub-collection under each room)
+│     └─ {roundId}
+│          ├─ roundNumber: number
+│          ├─ status: "open" | "resolved"
+│          ├─ totalPot: number
+│          ├─ winners: PlayerRef[]          # playerIds who won
+│          ├─ settledAt: ts
+│          └─ summary:
+│                └─ { playerId, totalBet, netChange }
+│
+└─ rounds/{roundId}/bets (sub-collection)
+        └─ {betId}
+             ├─ playerId: string
+             ├─ amount: number
+             ├─ action: "bet" | "allIn" | "revert" | "resolve"
+             ├─ sequence: number           # order of actions within the round
+             └─ createdAt: ts
+```
+
+- **Lobby join rules** – Clients query `rooms/{code}` and only allow joining when `status === "active"`. This matches the requirement that an *active* room remains open to additional players; an inactive one is host-only until they toggle it live.
+- **Per-round audit** – Each `rounds/{roundId}` doc captures who won and the per-player totals, while the nested `bets` collection stores the chronological sequence (player A bet X, player B bet Y, etc.). After the host resolves the round, `round.summary` is populated so the UI can display chip deltas without scanning every action.
+- **Room-level snapshots** – For quick rendering, the main room document can keep denormalized arrays such as the current `players` or a rolling `history` list, but Firestore remains the source of truth for high-fidelity logs (rounds + bets).
+
 ## Project Structure
 ```
 texas_holdem/
